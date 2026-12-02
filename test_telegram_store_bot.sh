@@ -1,5 +1,5 @@
 #!/bin/bash
-# Telegram Store Bot 应用配置生命周期与边界场景冒烟测试
+# Telegram Store Bot 应用配置生命周期、交互式数据卷选择、免提示更新与外部卷保护冒烟测试
 set -euo pipefail
 
 app_conf="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/telegramStoreBot.conf"
@@ -12,12 +12,13 @@ app_text_line="$(grep 'app_text=' "$app_conf")"
 test "$(printf '%s' "$app_text_line" | tr -cd '=' | wc -c | tr -d ' ')" -eq 1
 grep -Fx 'docker_app_plus' "$app_conf" >/dev/null
 
-# 2. 构造隔离沙盒模拟 /home/docker 运行时环境
+# 2. 构造隔离沙盒模拟 /home/docker 与 /root/telegramStoreBot 运行时环境
 sandbox_dir="$(mktemp -d)"
 trap 'rm -rf -- "$sandbox_dir"' EXIT
 
 docker_root="${sandbox_dir}/home_docker"
-mkdir -p "$docker_root"
+fake_home="${sandbox_dir}/fake_root"
+mkdir -p "$docker_root" "${fake_home}/telegramStoreBot"
 log_file="${sandbox_dir}/calls.log"
 : > "$log_file"
 
@@ -55,6 +56,8 @@ services:
   telegram-store-bot:
     image: ${IMAGE_REF:-ghcr.io/stanxu-symple/telegramstorebot:latest}
     container_name: telegram-store-bot
+    volumes:
+      - ./data:/app/data
 EOF
             ;;
         -C)
@@ -67,7 +70,9 @@ EOF
 }
 
 pull_fail_mirror=0
-container_exists=0
+container_state_file="${sandbox_dir}/container_state"
+printf '0' > "$container_state_file"
+legacy_mount_source=""
 docker() {
     printf 'docker:%s\n' "$*" >> "$log_file"
     if [ "$1" = "compose" ]; then
@@ -83,11 +88,11 @@ docker() {
                 return 0
                 ;;
             up)
-                container_exists=1
+                printf '1' > "$container_state_file"
                 return 0
                 ;;
             down)
-                container_exists=0
+                printf '0' > "$container_state_file"
                 return 0
                 ;;
             build)
@@ -95,10 +100,17 @@ docker() {
                 ;;
         esac
     elif [ "$1" = "inspect" ]; then
-        [ "$container_exists" -eq 1 ]
-        return $?
-    elif [ "$1" = "rm" ]; then
-        container_exists=0
+        if [ "$(cat "$container_state_file")" != "1" ]; then
+            return 1
+        fi
+        if [ "${3:-}" = "--format" ] && [ -n "$legacy_mount_source" ]; then
+            printf '%s' "$legacy_mount_source"
+        fi
+        return 0
+    elif [ "$1" = "stop" ] || [ "$1" = "rm" ]; then
+        if [ "$1" = "rm" ]; then
+            printf '0' > "$container_state_file"
+        fi
         return 0
     fi
     return 0
@@ -107,10 +119,11 @@ docker() {
 sleep() { :; }
 
 test_lifecycle() {
+    local HOME="$fake_home"
     local canshu="CN"
     local gh_proxy="https://gh.kejilion.pro/"
-    local KJ_APP_NONINTERACTIVE=1
     local KJ_TGSTORE_PULL_RETRIES=2
+    local KJ_TGSTORE_FORCE_PROMPT=1
     local docker_port="18881"
 
     # shellcheck source=/dev/null
@@ -119,50 +132,83 @@ test_lifecycle() {
     test "$app_id" = "telegramStoreBot"
     test "$docker_name" = "telegram-store-bot"
 
-    # 场景 A: CN 模式首次安装，模拟南大镜像源拉取失败并自动回退至 ghcr.io
+    # 场景 A: 首次交互式安装，验证相对路径拦截、/root 拦截、~/telegramStoreBot 展开、弱密码拦截与随机密码/主密钥生成
     pull_fail_mirror=1
-    install_out="$(docker_app_install)"
-    test -d "${docker_root}/telegramStoreBot/data/sqlite"
-    test -d "${docker_root}/telegramStoreBot/data/logs"
+    out_file="${sandbox_dir}/step_out.txt"
+    install_input="$(printf 'rel/path\n/root\n~/telegramStoreBot/\n\nchange_me_123\nshort123\n\n')"
+    docker_app_install <<< "$install_input" > "$out_file" 2>&1
+    install_out="$(cat "$out_file")"
+    test "$(cat "$container_state_file")" = "1"
+
+    test -d "${fake_home}/telegramStoreBot/sqlite"
+    test -d "${fake_home}/telegramStoreBot/logs"
+    test ! -e "${docker_root}/telegramStoreBot/data"
     test -f "${docker_root}/telegramStoreBot/.env"
 
     env_file="${docker_root}/telegramStoreBot/.env"
+    compose_file="${docker_root}/telegramStoreBot/docker-compose.yml"
+    grep -q 'TGSTORE_HOST_DATA_DIR' "$compose_file"
     test "$(tgstore_get_env HOST_PORT "$env_file")" = "18881"
+    test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${fake_home}/telegramStoreBot"
     test "$(tgstore_get_env ADMIN_USERNAME "$env_file")" = "admin"
     test "$(tgstore_get_env IMAGE_REF "$env_file")" = "ghcr.io/stanxu-symple/telegramstorebot:latest"
     generated_pwd="$(tgstore_get_env ADMIN_PASSWORD "$env_file")"
-    test "${#generated_pwd}" -eq 16
+    test "${#generated_pwd}" -eq 24
+    secret_key="$(tgstore_get_env SECRET_ENCRYPTION_KEY "$env_file")"
+    test "${#secret_key}" -ge 40
+    # 确保 SECRET_ENCRYPTION_KEY 明文不出现在控制台摘要输出中
+    [[ "$install_out" != *"$secret_key"* ]]
     [[ "$install_out" == *"Telegram Store Bot 安装完成"* ]]
     [[ "$install_out" == *"checked_ip:18881"* ]]
 
-    # 模拟 kejilion.sh 持久化端口文件，并写入包含特殊字符（$ 与 \）的密码验证更新保留能力
+    # 模拟持久化数据库文件、端口文件与包含特殊字符的密码
+    printf 'sqlite_data\n' > "${fake_home}/telegramStoreBot/sqlite/store.db"
     printf '%s\n' "19991" > "${docker_root}/${docker_name}_port.conf"
-    tgstore_set_env ADMIN_PASSWORD 'p@ss$w0rd\keep' "$env_file" single
+    tgstore_set_env ADMIN_PASSWORD 'p@ss$w0rd\keep_long_12' "$env_file" single
 
-    # 场景 B: 非交互更新，应保留自定义端口 19991 与原有特殊字符密码
+    # 场景 B: 更新阶段（即使允许交互且 stdin 为空），绝不重复弹出路径或密码询问，原样保留数据卷与 SECRET_ENCRYPTION_KEY
     canshu="default"
     docker_port="18081"
     pull_fail_mirror=0
-    update_out="$(docker_app_update)"
+    docker_app_update < /dev/null > "$out_file" 2>&1
+    update_out="$(cat "$out_file")"
     test "$(tgstore_get_env HOST_PORT "$env_file")" = "19991"
-    test "$(tgstore_get_env ADMIN_PASSWORD "$env_file")" = 'p@ss$w0rd\keep'
+    test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${fake_home}/telegramStoreBot"
+    test "$(tgstore_get_env ADMIN_PASSWORD "$env_file")" = 'p@ss$w0rd\keep_long_12'
+    test "$(tgstore_get_env SECRET_ENCRYPTION_KEY "$env_file")" = "$secret_key"
     [[ "$update_out" == *"Telegram Store Bot 更新完成"* ]]
     [[ "$update_out" == *"checked_ip:19991"* ]]
 
-    # 场景 C: 访问信息钩子隔离性校验
+    # 场景 C: 访问信息与前置钩子多应用隔离性校验
     access_self="$(docker_app_show_access_info)"
     [[ "$access_self" == *"/admin"* ]]
     [[ "$access_self" == *"/api/telegram/webhook"* ]]
+    [[ "$access_self" == *"${fake_home}/telegramStoreBot -> /app/data"* ]]
     app_id="CLIProxyAPI"
     access_other="$(docker_app_show_access_info)"
     [[ "$access_other" != *"/api/telegram/webhook"* ]]
+    docker_app_prepare_install < /dev/null
     app_id="telegramStoreBot"
 
-    # 场景 D: 完整卸载，验证容器与持久化目录全部清理
-    uninstall_out="$(docker_app_uninstall)"
+    # 场景 D: 卸载外部数据卷实例，验证编排目录清理但 /root/telegramStoreBot 外部数据完好保留
+    docker_app_uninstall > "$out_file" 2>&1
+    uninstall_out="$(cat "$out_file")"
+    [[ "$uninstall_out" == *"为保护数据安全已保留该目录"* ]]
     [[ "$uninstall_out" == *"卸载完成"* ]]
     test ! -e "${docker_root}/telegramStoreBot"
-    test "$container_exists" -eq 0
+    test "$(cat "$container_state_file")" = "0"
+    test -f "${fake_home}/telegramStoreBot/sqlite/store.db"
+
+    # 场景 E: 非交互模式默认数据卷安装与完整卸载
+    local KJ_APP_NONINTERACTIVE=1
+    KJ_TGSTORE_FORCE_PROMPT=0
+    docker_port="18081"
+    rm -f "${docker_root}/${docker_name}_port.conf"
+    docker_app_install < /dev/null > "$out_file" 2>&1
+    test -d "${docker_root}/telegramStoreBot/data/sqlite"
+    test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${docker_root}/telegramStoreBot/data"
+    docker_app_uninstall >/dev/null
+    test ! -e "${docker_root}/telegramStoreBot"
 }
 
 run_in_app_scope test_lifecycle
