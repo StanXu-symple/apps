@@ -1,5 +1,5 @@
 #!/bin/bash
-# Telegram Store Bot 应用配置生命周期、交互式数据卷选择、免提示更新与外部卷保护冒烟测试
+# Telegram Store Bot 应用配置生命周期、双端口隔离、多域名接口钩子、交互式数据卷选择与外部卷保护冒烟测试
 set -euo pipefail
 
 app_conf="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/telegramStoreBot.conf"
@@ -56,6 +56,9 @@ services:
   telegram-store-bot:
     image: ${IMAGE_REF:-ghcr.io/stanxu-symple/telegramstorebot:latest}
     container_name: telegram-store-bot
+    ports:
+      - "${HOST_PORT:-18081}:8080"
+      - "${ADMIN_HOST_PORT:-18082}:8081"
     volumes:
       - ./data:/app/data
 EOF
@@ -132,7 +135,16 @@ test_lifecycle() {
     test "$app_id" = "telegramStoreBot"
     test "$docker_name" = "telegram-store-bot"
 
-    # 场景 A: 首次交互式安装，验证相对路径拦截、/root 拦截、~/telegramStoreBot 展开、弱密码拦截与随机密码/主密钥生成
+    # 校验双端口选择后置钩子：先测试与主端口冲突自动拦截，再测试交互输入不同管理后台端口
+    if KJ_TGSTORE_ADMIN_PORT="18881" docker_app_after_choose_port >/dev/null 2>&1; then
+        echo "expected conflicting KJ_TGSTORE_ADMIN_PORT=18881 to fail" >&2
+        return 1
+    fi
+    admin_port_input="$(printf '18881\n18889\n')"
+    docker_app_after_choose_port <<< "$admin_port_input" >/dev/null
+    test "$TGSTORE_CHOSEN_ADMIN_PORT" = "18889"
+
+    # 场景 A: 首次交互式安装，验证相对路径拦截、/root 拦截、~/telegramStoreBot 展开、弱密码拦截、双端口与随机密码/主密钥生成
     pull_fail_mirror=1
     out_file="${sandbox_dir}/step_out.txt"
     install_input="$(printf 'rel/path\n/root\n~/telegramStoreBot/\n\nchange_me_123\nshort123\n\n')"
@@ -149,6 +161,7 @@ test_lifecycle() {
     compose_file="${docker_root}/telegramStoreBot/docker-compose.yml"
     grep -q 'TGSTORE_HOST_DATA_DIR' "$compose_file"
     test "$(tgstore_get_env HOST_PORT "$env_file")" = "18881"
+    test "$(tgstore_get_env ADMIN_HOST_PORT "$env_file")" = "18889"
     test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${fake_home}/telegramStoreBot"
     test "$(tgstore_get_env ADMIN_USERNAME "$env_file")" = "admin"
     test "$(tgstore_get_env IMAGE_REF "$env_file")" = "ghcr.io/stanxu-symple/telegramstorebot:latest"
@@ -159,34 +172,60 @@ test_lifecycle() {
     # 确保 SECRET_ENCRYPTION_KEY 明文不出现在控制台摘要输出中
     [[ "$install_out" != *"$secret_key"* ]]
     [[ "$install_out" == *"Telegram Store Bot 安装完成"* ]]
+    [[ "$install_out" == *"18889/admin"* ]]
+    [[ "$install_out" == *"9. 关联多域名访问"* ]]
     [[ "$install_out" == *"checked_ip:18881"* ]]
+
+    # 验证多域名接口钩子：绑定两个端点域名并持久化记录至 .env
+    docker_app_on_domain_bound shop "shop.malong-test.site" "18881"
+    docker_app_on_domain_bound admin "admin.malong-test.site" "18889"
+    test "$(tgstore_get_env SHOP_DOMAIN "$env_file")" = "shop.malong-test.site"
+    test "$(tgstore_get_env ADMIN_DOMAIN "$env_file")" = "admin.malong-test.site"
+
+    endpoints_out="$(docker_app_domain_endpoints)"
+    test "$(printf '%s\n' "$endpoints_out" | wc -l | tr -d ' ')" -eq 2
+    [[ "$endpoints_out" == *"shop|Web 前台商城|18881|/|shop.malong-test.site"* ]]
+    [[ "$endpoints_out" == *"admin|管理后台与 Webhook 回调|18889|/admin（Webhook: /api/telegram/webhook）|admin.malong-test.site"* ]]
 
     # 模拟持久化数据库文件、端口文件与包含特殊字符的密码
     printf 'sqlite_data\n' > "${fake_home}/telegramStoreBot/sqlite/store.db"
     printf '%s\n' "19991" > "${docker_root}/${docker_name}_port.conf"
     tgstore_set_env ADMIN_PASSWORD 'p@ss$w0rd\keep_long_12' "$env_file" single
 
-    # 场景 B: 更新阶段（即使允许交互且 stdin 为空），绝不重复弹出路径或密码询问，原样保留数据卷与 SECRET_ENCRYPTION_KEY
+    # 场景 B: 更新阶段（即使允许交互且 stdin 为空），绝不重复弹出路径或密码询问，原样保留双端口、已绑域名、数据卷与 SECRET_ENCRYPTION_KEY
     canshu="default"
     docker_port="18081"
     pull_fail_mirror=0
     docker_app_update < /dev/null > "$out_file" 2>&1
     update_out="$(cat "$out_file")"
     test "$(tgstore_get_env HOST_PORT "$env_file")" = "19991"
+    test "$(tgstore_get_env ADMIN_HOST_PORT "$env_file")" = "18889"
+    test "$(tgstore_get_env SHOP_DOMAIN "$env_file")" = "shop.malong-test.site"
+    test "$(tgstore_get_env ADMIN_DOMAIN "$env_file")" = "admin.malong-test.site"
     test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${fake_home}/telegramStoreBot"
     test "$(tgstore_get_env ADMIN_PASSWORD "$env_file")" = 'p@ss$w0rd\keep_long_12'
     test "$(tgstore_get_env SECRET_ENCRYPTION_KEY "$env_file")" = "$secret_key"
     [[ "$update_out" == *"Telegram Store Bot 更新完成"* ]]
     [[ "$update_out" == *"checked_ip:19991"* ]]
 
-    # 场景 C: 访问信息与前置钩子多应用隔离性校验
+    # 场景 C: 访问信息、域名解绑与多应用隔离性校验
     access_self="$(docker_app_show_access_info)"
-    [[ "$access_self" == *"/admin"* ]]
+    [[ "$access_self" == *"https://shop.malong-test.site"* ]]
+    [[ "$access_self" == *"https://admin.malong-test.site/admin"* ]]
     [[ "$access_self" == *"/api/telegram/webhook"* ]]
     [[ "$access_self" == *"${fake_home}/telegramStoreBot -> /app/data"* ]]
+
+    docker_app_on_domain_unbound "shop.malong-test.site"
+    test -z "$(tgstore_get_env SHOP_DOMAIN "$env_file")"
+    test "$(tgstore_get_env ADMIN_DOMAIN "$env_file")" = "admin.malong-test.site"
+
     app_id="CLIProxyAPI"
     access_other="$(docker_app_show_access_info)"
     [[ "$access_other" != *"/api/telegram/webhook"* ]]
+    if docker_app_domain_endpoints >/dev/null 2>&1; then
+        echo "expected non-telegramStoreBot app_id to return non-zero from docker_app_domain_endpoints" >&2
+        return 1
+    fi
     docker_app_prepare_install < /dev/null
     app_id="telegramStoreBot"
 
@@ -199,13 +238,16 @@ test_lifecycle() {
     test "$(cat "$container_state_file")" = "0"
     test -f "${fake_home}/telegramStoreBot/sqlite/store.db"
 
-    # 场景 E: 非交互模式默认数据卷安装与完整卸载
+    # 场景 E: 非交互模式默认双端口（18081 + 18082）数据卷安装与完整卸载
     local KJ_APP_NONINTERACTIVE=1
     KJ_TGSTORE_FORCE_PROMPT=0
     docker_port="18081"
     rm -f "${docker_root}/${docker_name}_port.conf"
+    docker_app_after_choose_port
     docker_app_install < /dev/null > "$out_file" 2>&1
     test -d "${docker_root}/telegramStoreBot/data/sqlite"
+    test "$(tgstore_get_env HOST_PORT "$env_file")" = "18081"
+    test "$(tgstore_get_env ADMIN_HOST_PORT "$env_file")" = "18082"
     test "$(tgstore_get_env TGSTORE_HOST_DATA_DIR "$env_file")" = "${docker_root}/telegramStoreBot/data"
     docker_app_uninstall >/dev/null
     test ! -e "${docker_root}/telegramStoreBot"
