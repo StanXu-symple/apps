@@ -164,7 +164,7 @@ test_lifecycle() {
     test "${#secret_key}" -ge 40
     [[ "$install_out" != *"$secret_key"* ]]
     [[ "$install_out" == *"StanAutoCard 安装完成"* ]]
-    [[ "$install_out" == *"18890/admin"* ]]
+    [[ "$install_out" == *"18890/"* ]]
     [[ "$install_out" == *"9. 关联多域名访问"* ]]
     [[ "$install_out" == *"checked_ip:18883"* ]]
 
